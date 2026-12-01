@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lithammer/shortuuid/v4"
@@ -30,6 +31,10 @@ import (
 func (s *APIService) PlanMemoImport(ctx context.Context, user *store.User, archive *memoexport.File) (*apipb.ImportMemosPlan, error) {
 	if user == nil || archive == nil {
 		return nil, errors.New("user and archive are required")
+	}
+	// Validate the archive is structurally sound before planning.
+	if err := validateArchiveContents(ctx, archive); err != nil {
+		return nil, err
 	}
 	exportTime, err := memoexport.ParseTime(archive.Manifest.ExportTime)
 	if err != nil {
@@ -95,6 +100,37 @@ func archiveIssues(warnings []memoexport.Warning) []*apipb.ImportMemosIssue {
 	return issues
 }
 
+// validateArchiveContents checks every content and attachment file in the
+// archive can be read, all timestamps parse, and all attachment metadata is
+// valid. It returns all problems at once without touching the database so
+// that a corrupt archive is rejected before any memo is written.
+func validateArchiveContents(ctx context.Context, archive *memoexport.File) error {
+	var errs []string
+	for _, record := range archive.Memos {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := archive.Content(record); err != nil {
+			errs = append(errs, fmt.Sprintf("memo %s: %v", record.UID, err))
+		}
+		if _, err := memoexport.ParseTime(record.CreateTime); err != nil {
+			errs = append(errs, fmt.Sprintf("memo %s: invalid createTime: %v", record.UID, err))
+		}
+		if _, err := memoexport.ParseTime(record.UpdateTime); err != nil {
+			errs = append(errs, fmt.Sprintf("memo %s: invalid updateTime: %v", record.UID, err))
+		}
+		for _, attachment := range record.Attachments {
+			if attachment.Path != "" {
+				if _, err := archive.ReadAttachment(&attachment); err != nil {
+					errs = append(errs, fmt.Sprintf("memo %s: attachment %s: %v", record.UID, attachment.UID, err))
+				}
+			}
+		}
+	}
+	return joinArchiveErrors(errs)
+}
+
+
 // writtenMemo pairs an archive record with the instance memo it was created
 // as or merged into, for the relation pass.
 type writtenMemo struct {
@@ -144,6 +180,11 @@ func (s *APIService) ImportMemoExport(ctx context.Context, user *store.User, arc
 	if err != nil {
 		return nil, err
 	}
+	// Pre-validate the archive contents before writing any data so that a
+	// corrupt or inconsistent archive is rejected in full.
+	if err := validateArchiveContents(ctx, archive); err != nil {
+		return nil, err
+	}
 	importer := &memoImporter{
 		service:        s,
 		ctx:            ctx,
@@ -156,6 +197,15 @@ func (s *APIService) ImportMemoExport(ctx context.Context, user *store.User, arc
 		resolved:       make(map[string]*store.Memo, len(archive.Memos)),
 		spaces:         make(map[string]*int32),
 	}
+	// Pre-build every memo to catch structural issues before any DB write.
+	// The warnings this produces are discarded; the actual write phase will
+	// generate its own authoritative set.
+	warningsBefore := len(importer.report.Warnings)
+	if err := importer.prevalidateMemos(); err != nil {
+		return nil, err
+	}
+	importer.report.Warnings = importer.report.Warnings[:warningsBefore]
+
 	for _, record := range archive.Memos {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -181,6 +231,45 @@ func (s *APIService) ImportMemoExport(ctx context.Context, user *store.User, arc
 		s.SSEHub.publishMemoChanged()
 	}
 	return importer.report, nil
+}
+
+// prevalidateMemos builds every memo record (including space resolution and
+// payload rebuild) and validates attachment metadata. It collects all errors
+// and returns them at once so that the caller sees every problem in a single
+// pass instead of discovering them one by one during the write loop.
+func (i *memoImporter) prevalidateMemos() error {
+	var errs []string
+	for _, record := range i.archive.Memos {
+		if err := i.ctx.Err(); err != nil {
+			return err
+		}
+		content, err := i.archive.Content(record)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("memo %s: %v", record.UID, err))
+			continue
+		}
+		if _, err := i.buildMemo(record, record.UID, content); err != nil {
+			errs = append(errs, fmt.Sprintf("memo %s: %v", record.UID, err))
+		}
+		for _, attachment := range record.Attachments {
+			if _, ok := normalizeMimeType(attachment.Type); !ok {
+				errs = append(errs, fmt.Sprintf("memo %s: attachment %s: invalid media type %q", record.UID, attachment.UID, attachment.Type))
+			}
+			if !validateFilename(attachment.Filename) {
+				errs = append(errs, fmt.Sprintf("memo %s: attachment %s: filename contains invalid characters", record.UID, attachment.UID))
+			}
+		}
+	}
+	return joinArchiveErrors(errs)
+}
+
+func joinArchiveErrors(errs []string) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	default:
+		return errors.Errorf("archive validation failed with %d error(s):\n%s", len(errs), strings.Join(errs, "\n"))
+	}
 }
 
 func (i *memoImporter) warn(uid, message string) {

@@ -225,7 +225,9 @@ func TestReaderAppliesFallbacksAndIgnoresUnknowns(t *testing.T) {
 	memo.ContentPath = ContentPath(memo.UID)
 	var buffer bytes.Buffer
 	writer := NewWriter(&buffer, fixtureExportTime)
-	require.NoError(t, writer.WriteManifest(&fixture.manifest))
+	manifest := fixture.manifest
+	manifest.Counts = nil
+	require.NoError(t, writer.WriteManifest(&manifest))
 	// Bypass the writer's validation so the record carries the unknown values.
 	raw, err := json.Marshal(struct {
 		*Memo
@@ -256,11 +258,10 @@ func TestReaderAppliesFallbacksAndIgnoresUnknowns(t *testing.T) {
 	for _, warning := range archive.Warnings {
 		messages = append(messages, warning.Message)
 	}
-	require.Len(t, messages, 4) // state, visibility, relation, manifest count
+	require.Len(t, messages, 3) // state, visibility, relation
 	require.Contains(t, messages[0], "unknown state")
 	require.Contains(t, messages[1], "unknown visibility")
 	require.Contains(t, messages[2], "unknown relation type")
-	require.Contains(t, messages[3], "manifest counts")
 }
 
 func TestReaderRejectsUnsafeArchives(t *testing.T) {

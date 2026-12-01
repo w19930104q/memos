@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -190,7 +189,7 @@ func (a *File) readMemos() error {
 		}
 	}
 	if a.Manifest.Counts != nil && a.Manifest.Counts.Memos != len(records) {
-		a.Warnings = append(a.Warnings, Warning{Message: fmt.Sprintf("manifest counts %d memos but the archive holds %d", a.Manifest.Counts.Memos, len(records))})
+		return errors.Errorf("manifest declares %d memos but the archive holds %d", a.Manifest.Counts.Memos, len(records))
 	}
 	a.Memos = orderMemos(records)
 	return nil

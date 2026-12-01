@@ -108,6 +108,13 @@ type Request struct {
 	SigningSecret string
 	// Payload is the value encoded as the JSON request body.
 	Payload any
+
+	// ID is an optional stable identifier for the webhook message. When set it
+	// becomes the webhook-id header, giving the same business event the same
+	// identity across retries and multiple subscriptions so receivers can
+	// deduplicate. When empty a fresh random ID is generated (backward
+	// compatible).
+	ID string
 }
 
 // resolveSigningKey returns the raw HMAC key for a signing secret. Secrets using
@@ -158,7 +165,11 @@ func Post(requestPayload *Request) error {
 			return errors.Wrapf(err, "failed to derive signing key for webhook to %s", requestPayload.URL)
 		}
 
-		msgID := "msg_" + uuid.NewV4().String()
+		msgID := requestPayload.ID
+		if msgID == "" {
+			msgID = uuid.NewV4().String()
+		}
+		msgID = "msg_" + msgID
 		timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 
 		mac := hmac.New(sha256.New, key)

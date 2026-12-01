@@ -17,17 +17,17 @@ import (
 
 // DispatchMemoCreatedWebhook dispatches a webhook when a memo is created.
 func (s *APIService) DispatchMemoCreatedWebhook(ctx context.Context, memo *apipb.Memo) error {
-	return s.dispatchMemoRelatedWebhook(ctx, memo, "memos.memo.created")
+	return s.dispatchMemoRelatedWebhook(ctx, memo, "memos.memo.created", "created")
 }
 
 // DispatchMemoUpdatedWebhook dispatches webhook when memo is updated.
 func (s *APIService) DispatchMemoUpdatedWebhook(ctx context.Context, memo *apipb.Memo) error {
-	return s.dispatchMemoRelatedWebhook(ctx, memo, "memos.memo.updated")
+	return s.dispatchMemoRelatedWebhook(ctx, memo, "memos.memo.updated", "updated")
 }
 
 // DispatchMemoDeletedWebhook dispatches webhook when memo is deleted.
 func (s *APIService) DispatchMemoDeletedWebhook(ctx context.Context, memo *apipb.Memo) error {
-	return s.dispatchMemoRelatedWebhook(ctx, memo, "memos.memo.deleted")
+	return s.dispatchMemoRelatedWebhook(ctx, memo, "memos.memo.deleted", "deleted")
 }
 
 // DispatchMemoCommentCreatedWebhook dispatches webhook to the related memo owner when a comment is created.
@@ -78,12 +78,12 @@ func (s *APIService) DispatchMemoCommentCreatedWebhook(
 		return err
 	}
 	for _, hook := range webhooks {
-		webhook.PostAsync(newMemoWebhookRequest(hook, "memos.memo.comment.created", commentMessage))
+		webhook.PostAsync(newMemoWebhookRequest(hook, "memos.memo.comment.created", commentMessage, memoWebhookID(commentMessage.Name, "comment.created")))
 	}
 	return nil
 }
 
-func (s *APIService) dispatchMemoRelatedWebhook(ctx context.Context, memo *apipb.Memo, activityType string) error {
+func (s *APIService) dispatchMemoRelatedWebhook(ctx context.Context, memo *apipb.Memo, activityType, activitySuffix string) error {
 	creator, err := ResolveUserByName(ctx, s.Store, memo.Creator)
 	if err != nil {
 		return status.Errorf(codes.InvalidArgument, "invalid memo creator")
@@ -97,7 +97,7 @@ func (s *APIService) dispatchMemoRelatedWebhook(ctx context.Context, memo *apipb
 		return err
 	}
 	for _, hook := range webhooks {
-		webhook.PostAsync(newMemoWebhookRequest(hook, activityType, memo))
+		webhook.PostAsync(newMemoWebhookRequest(hook, activityType, memo, memoWebhookID(memo.Name, activitySuffix)))
 	}
 	return nil
 }
@@ -115,11 +115,12 @@ type memoWebhookPayload struct {
 	Memo *apipb.Memo `json:"memo"`
 }
 
-func newMemoWebhookRequest(hook *storepb.WebhooksUserSetting_Webhook, activityType string, memo *apipb.Memo) *webhook.Request {
+func newMemoWebhookRequest(hook *storepb.WebhooksUserSetting_Webhook, activityType string, memo *apipb.Memo, id string) *webhook.Request {
 	return &webhook.Request{
 		URL:           hook.Url,
 		Label:         activityType,
 		SigningSecret: hook.SigningSecret,
+		ID:            id,
 		Payload: &memoWebhookPayload{
 			URL:          hook.Url,
 			ActivityType: activityType,
@@ -127,6 +128,13 @@ func newMemoWebhookRequest(hook *storepb.WebhooksUserSetting_Webhook, activityTy
 			Memo:         memo,
 		},
 	}
+}
+
+// memoWebhookID returns a stable webhook message identifier for a memo event.
+// The same memo and activity suffix always produce the same ID so receivers
+// can deduplicate across retries and multiple subscription targets.
+func memoWebhookID(memoName, activitySuffix string) string {
+	return "memo-" + memoName + "-" + activitySuffix
 }
 
 // memoSnippetLength is how much of a memo its snippet carries. A snippet is drawn on one line that

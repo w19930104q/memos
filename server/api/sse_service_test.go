@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,14 +53,22 @@ func collectEventsFor(ch <-chan []byte, d time.Duration) []string {
 	}
 }
 
+// frameContains checks if an SSE frame contains the given substring.
+func frameContains(t *testing.T, frame []byte, substr string) bool {
+	t.Helper()
+	return strings.Contains(string(frame), substr)
+}
+
 func requireMemoChanged(t *testing.T, ch <-chan []byte) {
 	t.Helper()
-	require.Equal(t, memoChangedSSEFrame, string(mustReceive(t, ch, time.Second)))
+	frame := mustReceive(t, ch, time.Second)
+	require.True(t, frameContains(t, frame, `"type":"memo.changed"`), "expected memo.changed event, got: %s", frame)
 }
 
 func requireSpaceChanged(t *testing.T, ch <-chan []byte) {
 	t.Helper()
-	require.Equal(t, spaceChangedSSEFrame, string(mustReceive(t, ch, time.Second)))
+	frame := mustReceive(t, ch, time.Second)
+	require.True(t, frameContains(t, frame, `"type":"space.changed"`), "expected space.changed event, got: %s", frame)
 }
 
 func requireNoMemoChanged(t *testing.T, ch <-chan []byte) {
@@ -414,7 +423,7 @@ func TestCreateComment_NoDuplicateSSEBroadcast(t *testing.T) {
 	events := collectEventsFor(client.events, 150*time.Millisecond)
 
 	require.Len(t, events, 1, "expected exactly one SSE event for a comment creation, got: %v", events)
-	assert.Equal(t, memoChangedSSEFrame, events[0])
+	assert.Contains(t, events[0], `"type":"memo.changed"`)
 }
 
 func TestCreateComment_SSEBroadcastContainsNoSubject(t *testing.T) {
@@ -487,7 +496,7 @@ func TestCreateMemoWithAttachment_NoDuplicateUpdatedSSEBroadcast(t *testing.T) {
 	events := collectEventsFor(client.events, 150*time.Millisecond)
 
 	require.Len(t, events, 1, "expected exactly one SSE event for memo creation with attachment, got: %v", events)
-	assert.Equal(t, memoChangedSSEFrame, events[0])
+	assert.Contains(t, events[0], `"type":"memo.changed"`)
 }
 
 func TestUpsertMemoReactionPublishesMemoChanged(t *testing.T) {
@@ -730,4 +739,173 @@ func TestSetMemoRelationsPublishesMemoChanged(t *testing.T) {
 
 	requireMemoChanged(t, client.events)
 	mustNotReceive(t, client.events, 100*time.Millisecond)
+}
+
+// ---- SSE reconnection with Last-Event-ID ----
+
+func TestSSEReconnection_ReplayMissedEvents(t *testing.T) {
+	ctx := context.Background()
+	svc := newIntegrationService(t)
+	owner, err := svc.Store.CreateUser(ctx, &store.User{
+		Username: "replay-owner", Role: store.RoleAdmin, Email: "replay-owner@example.com",
+	})
+	require.NoError(t, err)
+	ownerCtx := userCtx(ctx, owner.ID)
+
+	// Publish Memo, Space, Memo — three changes.
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "replay-1",
+		Memo:   &apipb.Memo{Content: "first memo", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err) // seq 1: memo.changed
+
+	_, err = svc.CreateSpace(ownerCtx, &apipb.CreateSpaceRequest{
+		SpaceId: "replay-space",
+		Space:   &apipb.Space{Title: "Replay Space"},
+	})
+	require.NoError(t, err) // seq 2: space.changed
+
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "replay-2",
+		Memo:   &apipb.Memo{Content: "second memo", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err) // seq 3: memo.changed
+
+	// Simulate a client that last saw seq 1.
+	history := svc.SSEHub.HistorySince(1)
+	require.Len(t, history, 2, "should replay seq 2 and 3")
+	require.Contains(t, string(history[0].frame), `"type":"space.changed"`)
+	require.Contains(t, string(history[0].frame), `"seq":2`)
+	require.Contains(t, string(history[1].frame), `"type":"memo.changed"`)
+	require.Contains(t, string(history[1].frame), `"seq":3`)
+}
+
+func TestSSEReconnection_AlreadyCaughtUp(t *testing.T) {
+	ctx := context.Background()
+	svc := newIntegrationService(t)
+	owner, err := svc.Store.CreateUser(ctx, &store.User{
+		Username: "caughtup-owner", Role: store.RoleAdmin, Email: "caughtup-owner@example.com",
+	})
+	require.NoError(t, err)
+	ownerCtx := userCtx(ctx, owner.ID)
+
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "caughtup-memo",
+		Memo:   &apipb.Memo{Content: "only memo", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err) // seq 1
+
+	// Client last saw seq 1 — already caught up.
+	history := svc.SSEHub.HistorySince(1)
+	require.Nil(t, history, "should be nil when already at latest")
+
+	// CaughtUpFrame should have the current sequence.
+	frame := string(svc.SSEHub.CaughtUpFrame())
+	require.Contains(t, frame, `"type":"server.caught-up"`)
+}
+
+func TestSSEReconnection_GapTooLarge(t *testing.T) {
+	svc := newIntegrationService(t)
+
+	// Publish many events to overflow the history buffer.
+	for i := 0; i < sseHistoryCapacity+10; i++ {
+		svc.SSEHub.publishMemoChanged()
+	}
+
+	// Client last saw seq 1 — gap exceeds capacity.
+	history := svc.SSEHub.HistorySince(1)
+	require.Empty(t, history, "should return empty when gap exceeds capacity")
+
+	// ResetFrame should request full refresh.
+	frame := string(svc.SSEHub.ResetFrame())
+	require.Contains(t, frame, `"type":"server.reset"`)
+}
+
+func TestSSEReconnection_SequenceNumbersAreConsecutive(t *testing.T) {
+	ctx := context.Background()
+	svc := newIntegrationService(t)
+	owner, err := svc.Store.CreateUser(ctx, &store.User{
+		Username: "seq-owner", Role: store.RoleAdmin, Email: "seq-owner@example.com",
+	})
+	require.NoError(t, err)
+	ownerCtx := userCtx(ctx, owner.ID)
+
+	seqBefore := svc.SSEHub.CurrentSeq()
+
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "seq-memo-1",
+		Memo:   &apipb.Memo{Content: "seq memo 1", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err)
+	require.Equal(t, seqBefore+1, svc.SSEHub.CurrentSeq())
+
+	seqBefore = svc.SSEHub.CurrentSeq()
+	_, err = svc.CreateSpace(ownerCtx, &apipb.CreateSpaceRequest{
+		SpaceId: "seq-space",
+		Space:   &apipb.Space{Title: "Seq Space"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, seqBefore+1, svc.SSEHub.CurrentSeq())
+
+	seqBefore = svc.SSEHub.CurrentSeq()
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "seq-memo-2",
+		Memo:   &apipb.Memo{Content: "seq memo 2", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err)
+	require.Equal(t, seqBefore+1, svc.SSEHub.CurrentSeq())
+
+	// Total: 3 events published.
+	require.Equal(t, uint64(3), svc.SSEHub.CurrentSeq())
+}
+
+func TestSSEReconnection_ServerResetIncludesSeq(t *testing.T) {
+	hub := NewSSEHub()
+	hub.publishMemoChanged() // seq 1
+
+	frame := string(hub.ResetFrame())
+	require.Contains(t, frame, `"type":"server.reset"`)
+	require.Contains(t, frame, `"seq":1`)
+	require.Contains(t, frame, "id: 1\n")
+}
+
+func TestSSEReconnection_CaughtUpIncludesSeq(t *testing.T) {
+	hub := NewSSEHub()
+	hub.publishMemoChanged() // seq 1
+
+	frame := string(hub.CaughtUpFrame())
+	require.Contains(t, frame, `"type":"server.caught-up"`)
+	require.Contains(t, frame, `"seq":1`)
+	require.Contains(t, frame, "id: 1\n")
+}
+
+func TestSSEReconnection_ReplayDoesNotDuplicate(t *testing.T) {
+	ctx := context.Background()
+	svc := newIntegrationService(t)
+	owner, err := svc.Store.CreateUser(ctx, &store.User{
+		Username: "nodup-owner", Role: store.RoleAdmin, Email: "nodup-owner@example.com",
+	})
+	require.NoError(t, err)
+	ownerCtx := userCtx(ctx, owner.ID)
+
+	// Publish 2 events.
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "nodup-1",
+		Memo:   &apipb.Memo{Content: "first", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err)
+	_, err = svc.CreateMemo(ownerCtx, &apipb.CreateMemoRequest{
+		MemoId: "nodup-2",
+		Memo:   &apipb.Memo{Content: "second", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err)
+
+	// Replay from seq 1: should get exactly 1 entry (seq 2).
+	history := svc.SSEHub.HistorySince(1)
+	require.Len(t, history, 1)
+	require.Equal(t, uint64(2), history[0].seq)
+
+	// Replay from seq 2: should be nil (already caught up).
+	history = svc.SSEHub.HistorySince(2)
+	require.Nil(t, history)
 }

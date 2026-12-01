@@ -140,7 +140,14 @@ func TestHTTPStreaming(t *testing.T) {
 	require.Equal(t, http.StatusOK, created.StatusCode)
 	line, err = reader.ReadString('\n')
 	require.NoError(t, err)
-	require.Equal(t, "data: {\"type\":\"memo.changed\"}\n", line)
+	require.Equal(t, "id: 1\n", line)
+	line, err = reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "data: {\"type\":\"memo.changed\",\"seq\":1}\n", line)
+
+	line, err = reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "\n", line)
 
 	s.apiService.SSEHub.Close()
 	_, err = io.ReadAll(reader)

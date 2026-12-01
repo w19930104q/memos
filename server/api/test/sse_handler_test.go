@@ -3,9 +3,11 @@ package test
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,7 +117,10 @@ func TestSSEHandler_Authentication(t *testing.T) {
 
 		line, err = reader.ReadString('\n')
 		require.NoError(t, err)
-		require.Equal(t, "data: {\"type\":\"memo.changed\"}\n", line)
+		require.Contains(t, line, "id: 1")
+		line, err = reader.ReadString('\n')
+		require.NoError(t, err)
+		require.Contains(t, line, `"type":"memo.changed"`)
 		line, err = reader.ReadString('\n')
 		require.NoError(t, err)
 		require.Equal(t, "\n", line)
@@ -153,4 +158,174 @@ func TestSSEHandler_Authentication(t *testing.T) {
 			t.Fatal("SSE stream did not close after hub close")
 		}
 	})
+}
+
+func TestSSEHandler_LastEventIDReplay(t *testing.T) {
+	ctx := context.Background()
+	ts := NewTestService(t)
+	defer ts.Cleanup()
+
+	user, err := ts.CreateRegularUser(ctx, "sse-replay-user")
+	require.NoError(t, err)
+
+	token, _, err := auth.GenerateAccessTokenV2(
+		user.ID,
+		user.Username,
+		string(user.Role),
+		string(user.RowStatus),
+		user.PasswordHash,
+		[]byte(ts.Secret),
+	)
+	require.NoError(t, err)
+
+	e := http.NewServeMux()
+	api.RegisterSSERoutes(e, ts.Service.SSEHub, ts.Store, ts.Secret)
+
+	// Publish 3 events before connecting: Memo, Space, Memo.
+	uctx := ts.CreateUserContext(ctx, user.ID)
+	_, err = ts.Service.CreateMemo(uctx, &apipb.CreateMemoRequest{
+		MemoId: "replay-memo-1",
+		Memo:   &apipb.Memo{Content: "replay memo 1", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err)
+	_, err = ts.Service.CreateSpace(uctx, &apipb.CreateSpaceRequest{
+		SpaceId: "replay-space",
+		Space:   &apipb.Space{Title: "Replay Space"},
+	})
+	require.NoError(t, err)
+	_, err = ts.Service.CreateMemo(uctx, &apipb.CreateMemoRequest{
+		MemoId: "replay-memo-2",
+		Memo:   &apipb.Memo{Content: "replay memo 2", Visibility: apipb.Visibility_PUBLIC},
+	})
+	require.NoError(t, err)
+
+	t.Run("Last-Event-ID replays missed events", func(t *testing.T) {
+		server := httptest.NewTestServer(t, e)
+		client := server.Client()
+
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, server.URL+"/api/sse", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Last-Event-ID", "1")
+
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		reader := bufio.NewReader(resp.Body)
+		// Skip connected comment.
+		readSSELine(t, reader) // ": connected"
+		readSSELine(t, reader) // "" (blank)
+
+		// Should replay seq 2 (space.changed).
+		idLine := readSSELine(t, reader)
+		require.Equal(t, "id: 2", strings.TrimSpace(idLine))
+		dataLine := readSSELine(t, reader)
+		require.Contains(t, dataLine, `"type":"space.changed"`)
+		require.Contains(t, dataLine, `"seq":2`)
+		readSSELine(t, reader) // blank
+
+		// Should replay seq 3 (memo.changed).
+		idLine = readSSELine(t, reader)
+		require.Equal(t, "id: 3", strings.TrimSpace(idLine))
+		dataLine = readSSELine(t, reader)
+		require.Contains(t, dataLine, `"type":"memo.changed"`)
+		require.Contains(t, dataLine, `"seq":3`)
+	})
+
+	t.Run("Last-Event-ID when already caught up sends caught-up", func(t *testing.T) {
+		server := httptest.NewTestServer(t, e)
+		client := server.Client()
+
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, server.URL+"/api/sse", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Last-Event-ID", "3") // Already at latest.
+
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		reader := bufio.NewReader(resp.Body)
+		readSSELine(t, reader) // ": connected"
+		readSSELine(t, reader) // blank
+
+		idLine := readSSELine(t, reader)
+		require.Equal(t, "id: 3", strings.TrimSpace(idLine))
+		dataLine := readSSELine(t, reader)
+		require.Contains(t, dataLine, `"type":"server.caught-up"`)
+	})
+
+	t.Run("Last-Event-ID too old sends reset", func(t *testing.T) {
+		server := httptest.NewTestServer(t, e)
+		client := server.Client()
+
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, server.URL+"/api/sse", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Last-Event-ID", fmt.Sprintf("%d", 0)) // seq 0 predates any event.
+
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		reader := bufio.NewReader(resp.Body)
+		readSSELine(t, reader) // ": connected"
+		readSSELine(t, reader) // blank
+
+		idLine := readSSELine(t, reader)
+		require.Equal(t, "id: 3", strings.TrimSpace(idLine))
+		dataLine := readSSELine(t, reader)
+		require.Contains(t, dataLine, `"type":"server.reset"`)
+	})
+
+	t.Run("No Last-Event-ID streams normally (backward compat)", func(t *testing.T) {
+		server := httptest.NewTestServer(t, e)
+		client := server.Client()
+
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, server.URL+"/api/sse", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		// No Last-Event-ID header.
+
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		reader := bufio.NewReader(resp.Body)
+		readSSELine(t, reader) // ": connected"
+		readSSELine(t, reader) // blank
+
+		// Publish a new event; it should arrive with a sequence.
+		_, err = ts.Service.CreateMemo(uctx, &apipb.CreateMemoRequest{
+			MemoId: "backward-compat-memo",
+			Memo:   &apipb.Memo{Content: "backward compat", Visibility: apipb.Visibility_PUBLIC},
+		})
+		require.NoError(t, err)
+
+		idLine := readSSELine(t, reader)
+		require.Equal(t, "id: 4", strings.TrimSpace(idLine))
+		dataLine := readSSELine(t, reader)
+		require.Contains(t, dataLine, `"type":"memo.changed"`)
+		require.Contains(t, dataLine, `"seq":4`)
+	})
+}
+
+func readSSELine(t *testing.T, reader *bufio.Reader) string {
+	t.Helper()
+	line, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	return line
 }

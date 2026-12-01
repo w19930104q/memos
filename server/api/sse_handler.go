@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/usememos/memos/internal/httphandler"
@@ -28,6 +29,8 @@ func RegisterSSERoutes(mux *http.ServeMux, hub *SSEHub, storeInstance *store.Sto
 
 // handleSSE handles the SSE connection for live memo refresh.
 // Authentication is done via Bearer token in the Authorization header.
+// If a Last-Event-ID header is present, the server replays missed events
+// from its history ring buffer before streaming live events.
 func handleSSE(w http.ResponseWriter, r *http.Request, hub *SSEHub, authenticator *auth.Authenticator) error {
 	// Authenticate the request.
 	authHeader := r.Header.Get("Authorization")
@@ -39,6 +42,9 @@ func handleSSE(w http.ResponseWriter, r *http.Request, hub *SSEHub, authenticato
 	if userID == 0 {
 		return httphandler.JSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 	}
+
+	// Parse Last-Event-ID for reconnection catch-up.
+	lastSeq := parseLastEventID(r)
 
 	// Set SSE headers.
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -58,12 +64,12 @@ func handleSSE(w http.ResponseWriter, r *http.Request, hub *SSEHub, authenticato
 	}
 
 	// Subscribe to the hub.
-	client := hub.Subscribe()
+	client := hub.SubscribeWithLastSeq(lastSeq)
 	defer hub.Unsubscribe(client)
 
 	ctx := r.Context()
 
-	slog.Debug("SSE client connected", "userID", userID)
+	slog.Debug("SSE client connected", "userID", userID, "lastSeq", lastSeq)
 
 	// Send an initial comment so clients and dev proxies observe the stream
 	// immediately instead of waiting for the first heartbeat or data event.
@@ -72,6 +78,40 @@ func handleSSE(w http.ResponseWriter, r *http.Request, hub *SSEHub, authenticato
 	}
 	if flusher != nil {
 		flusher.Flush()
+	}
+
+	// Replay missed events when the client provides a Last-Event-ID.
+	if lastSeq > 0 {
+		history := hub.HistorySince(lastSeq)
+		if history == nil {
+			// Already at or past the current sequence; send caught-up.
+			frame := hub.CaughtUpFrame()
+			if _, err := w.Write(frame); err != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		} else if len(history) == 0 {
+			// Gap too large for the history buffer; request full refresh.
+			frame := hub.ResetFrame()
+			if _, err := w.Write(frame); err != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		} else {
+			// Replay buffered events in order.
+			for _, entry := range history {
+				if _, err := w.Write(entry.frame); err != nil {
+					return nil
+				}
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
 	}
 
 	// Heartbeats are only needed after a period with no event data.
@@ -142,4 +182,18 @@ func getSSEClientUserID(result *auth.AuthResult) int32 {
 		return result.User.ID
 	}
 	return 0
+}
+
+// parseLastEventID extracts a sequence number from the Last-Event-ID header.
+// Returns 0 if the header is absent or unparseable.
+func parseLastEventID(r *http.Request) uint64 {
+	v := r.Header.Get("Last-Event-ID")
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }

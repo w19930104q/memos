@@ -22,6 +22,8 @@ const SSE_SYNC_CHANNEL_NAME = "memos-sse-sync";
 
 const MEMO_CHANGED_SSE_EVENT_TYPE = "memo.changed" as const;
 const SPACE_CHANGED_SSE_EVENT_TYPE = "space.changed" as const;
+const SERVER_RESET_SSE_EVENT_TYPE = "server.reset" as const;
+const SERVER_CAUGHT_UP_SSE_EVENT_TYPE = "server.caught-up" as const;
 
 // ---------------------------------------------------------------------------
 // Shared connection status store (singleton)
@@ -60,7 +62,20 @@ export function useSSEConnectionStatus(): SSEConnectionStatus {
 
 interface SSEChangeEvent {
   type: typeof MEMO_CHANGED_SSE_EVENT_TYPE | typeof SPACE_CHANGED_SSE_EVENT_TYPE;
+  seq?: number;
 }
+
+interface SSEResetEvent {
+  type: typeof SERVER_RESET_SSE_EVENT_TYPE;
+  seq?: number;
+}
+
+interface SSECaughtUpEvent {
+  type: typeof SERVER_CAUGHT_UP_SSE_EVENT_TYPE;
+  seq?: number;
+}
+
+type SSEParsedEvent = SSEChangeEvent | SSEResetEvent | SSECaughtUpEvent;
 
 type SSESyncMessage =
   | { kind: "event"; event: SSEChangeEvent }
@@ -76,12 +91,19 @@ type SSESyncMessage =
  * Space- and memo-backed React Query caches when a change event is received.
  *
  * This enables real-time updates across all open instances of the app.
+ *
+ * On reconnect, the client sends a Last-Event-ID header with the last known
+ * sequence number so the server can replay missed events. If the gap is too
+ * large, the server sends a server.reset event to trigger a full refresh.
+ * If the client is already up to date, a server.caught-up event is sent and
+ * no invalidation occurs.
  */
 export function useLiveMemoRefresh() {
   const queryClient = useQueryClient();
   const { currentUser } = useAuth();
   const retryDelayRef = useRef(INITIAL_RETRY_DELAY_MS);
   const hasConnectedOnceRef = useRef(false);
+  const lastSeqRef = useRef<number>(0);
 
   const currentUserName = currentUser?.name;
   const handleEvent = useCallback((event: SSEChangeEvent) => handleSSEEvent(event, queryClient), [queryClient]);
@@ -116,6 +138,7 @@ export function useLiveMemoRefresh() {
     const runConnectionLoop = async (signal: AbortSignal) => {
       while (mounted && !signal.aborted) {
         let connectedAt: number | undefined;
+        let needsFullRefresh = false;
 
         try {
           publishStatus("connecting");
@@ -128,7 +151,7 @@ export function useLiveMemoRefresh() {
             return;
           }
 
-          let response = await fetchSSEStream(token, signal);
+          let response = await fetchSSEStream(token, signal, lastSeqRef.current);
 
           if (response.status === 401) {
             await cancelResponseBody(response);
@@ -137,7 +160,7 @@ export function useLiveMemoRefresh() {
             if (!token) {
               throw new Error("SSE connection failed: missing token after refresh");
             }
-            response = await fetchSSEStream(token, signal);
+            response = await fetchSSEStream(token, signal, lastSeqRef.current);
           }
 
           if (signal.aborted) {
@@ -152,14 +175,14 @@ export function useLiveMemoRefresh() {
 
           connectedAt = Date.now();
           publishStatus("connected");
-          if (hasConnectedOnceRef.current) {
-            // Resync active collaborative views after reconnect because the server may have
-            // dropped events while the client was disconnected or backpressured.
-            invalidateAllLiveQueries(queryClient);
-          }
-          hasConnectedOnceRef.current = true;
 
-          await consumeSSEStream(response.body, signal, publishEvent);
+          needsFullRefresh = await consumeSSEStream(
+            response.body,
+            signal,
+            publishEvent,
+            lastSeqRef,
+            hasConnectedOnceRef.current,
+          );
         } catch (err: unknown) {
           if (!isAbortError(err)) {
             // Connection lost or failed; retry below with exponential backoff.
@@ -168,6 +191,10 @@ export function useLiveMemoRefresh() {
 
         if (connectedAt !== undefined && Date.now() - connectedAt >= STABLE_CONNECTION_THRESHOLD_MS) {
           retryDelayRef.current = INITIAL_RETRY_DELAY_MS;
+        }
+
+        if (needsFullRefresh && mounted) {
+          invalidateAllLiveQueries(queryClient);
         }
 
         if (!mounted || signal.aborted) {
@@ -278,6 +305,9 @@ export function useLiveMemoRefresh() {
             break;
           }
           if (message.status === "connected") {
+            // On cross-tab reconnect notification, do a full refresh as a
+            // safety net. The leader tab handles precise catch-up via
+            // Last-Event-ID.
             if (hasConnectedOnceRef.current) {
               invalidateAllLiveQueries(queryClient);
             }
@@ -399,22 +429,33 @@ async function cancelResponseBody(response: Response): Promise<void> {
   }
 }
 
-// The stream reports its outcome like every API call: reconnecting is a sign the server is back.
-function fetchSSEStream(token: string, signal: AbortSignal): Promise<Response> {
+function fetchSSEStream(token: string, signal: AbortSignal, lastSeq: number): Promise<Response> {
+  const headers: Record<string, string> = {
+    Accept: "text/event-stream",
+    Authorization: `Bearer ${token}`,
+  };
+  if (lastSeq > 0) {
+    headers["Last-Event-ID"] = String(lastSeq);
+  }
   return reachabilityFetch("/api/sse", {
-    headers: {
-      Accept: "text/event-stream",
-      Authorization: `Bearer ${token}`,
-    },
+    headers,
     signal,
     credentials: "include",
   });
 }
 
-async function consumeSSEStream(body: ReadableStream<Uint8Array>, signal: AbortSignal, onEvent: (event: SSEChangeEvent) => void) {
+async function consumeSSEStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onEvent: (event: SSEChangeEvent) => void,
+  lastSeqRef: { current: number },
+  hasConnectedOnce: boolean,
+): Promise<boolean> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let needsFullRefresh = false;
+  let receivedEventOnThisConnection = false;
 
   const cancelReader = () => {
     void reader.cancel().catch(() => {
@@ -440,18 +481,29 @@ async function consumeSSEStream(body: ReadableStream<Uint8Array>, signal: AbortS
       for (const message of messages) {
         if (!message.trim()) continue;
 
-        // Parse SSE format: lines starting with "data: " contain JSON payload.
-        // Lines starting with ":" are comments (heartbeats).
-        for (const line of message.split("\n")) {
-          if (line.startsWith("data: ")) {
-            const jsonStr = line.slice(6);
-            try {
-              const event = JSON.parse(jsonStr) as SSEChangeEvent;
-              onEvent(event);
-            } catch {
-              // Ignore malformed JSON.
-            }
-          }
+        const parsed = parseSSEMessage(message);
+        if (!parsed) continue;
+
+        receivedEventOnThisConnection = true;
+        hasConnectedOnce = true;
+
+        // Track the last sequence number.
+        if (parsed.seq !== undefined) {
+          lastSeqRef.current = parsed.seq;
+        }
+
+        switch (parsed.type) {
+          case SERVER_RESET_SSE_EVENT_TYPE:
+            // Gap too large; request a full refresh after this reconnection.
+            needsFullRefresh = true;
+            break;
+          case SERVER_CAUGHT_UP_SSE_EVENT_TYPE:
+            // Already up to date; no invalidation needed.
+            break;
+          case MEMO_CHANGED_SSE_EVENT_TYPE:
+          case SPACE_CHANGED_SSE_EVENT_TYPE:
+            onEvent(parsed as SSEChangeEvent);
+            break;
         }
       }
     }
@@ -459,6 +511,50 @@ async function consumeSSEStream(body: ReadableStream<Uint8Array>, signal: AbortS
     signal.removeEventListener("abort", cancelReader);
     reader.releaseLock();
   }
+
+  // If this is a reconnection and no catch-up events were received
+  // (no Last-Event-ID was sent), do a full refresh as a safety net.
+  if (hasConnectedOnce && !receivedEventOnThisConnection && lastSeqRef.current === 0) {
+    needsFullRefresh = true;
+  }
+
+  return needsFullRefresh;
+}
+
+/**
+ * Parse an SSE message into a typed event.
+ * Handles both the id: line (sequence number) and the data: line (JSON payload).
+ */
+function parseSSEMessage(message: string): SSEParsedEvent | null {
+  let seq: number | undefined;
+  let result: SSEParsedEvent | null = null;
+
+  for (const line of message.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("id: ")) {
+      const idStr = trimmed.slice(4);
+      const n = Number(idStr);
+      if (!Number.isNaN(n)) {
+        seq = n;
+      }
+    } else if (trimmed.startsWith("data: ")) {
+      const jsonStr = trimmed.slice(6);
+      try {
+        const parsed = JSON.parse(jsonStr) as SSEParsedEvent;
+        if (parsed.type && typeof parsed.type === "string") {
+          result = parsed;
+        }
+      } catch {
+        // Ignore malformed JSON.
+      }
+    }
+  }
+
+  if (result && seq !== undefined && result.seq === undefined) {
+    result.seq = seq;
+  }
+
+  return result;
 }
 
 function handleSSEEvent(event: SSEChangeEvent, queryClient: ReturnType<typeof useQueryClient>) {

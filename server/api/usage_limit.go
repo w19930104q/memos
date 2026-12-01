@@ -10,9 +10,15 @@ import (
 	"github.com/usememos/memos/store"
 )
 
-// checkMemoQuota refuses a new memo when the user has reached the memo limit.
-func (s *APIService) checkMemoQuota(ctx context.Context, userID int32) error {
-	return s.quotaError(ctx, userID, usagelimit.CheckMemoCreate(ctx, s.Store, userID))
+// checkMemoQuota reserves a memo slot and returns a *Refusal when the user has
+// reached the memo limit. The caller must Release the reservation after the
+// memo row is persisted.
+func (s *APIService) checkMemoQuota(ctx context.Context, userID int32) (*usagelimit.Reservation, error) {
+	res, err := usagelimit.CheckMemoCreate(ctx, s.Store, s.UsageLimitTracker, userID)
+	if err != nil {
+		return nil, s.quotaError(ctx, userID, err)
+	}
+	return res, nil
 }
 
 // checkMemoContentQuota refuses content larger than the memo owner's limit.
@@ -20,20 +26,32 @@ func (s *APIService) checkMemoContentQuota(ctx context.Context, userID int32, co
 	return s.quotaError(ctx, userID, usagelimit.CheckMemoContentSize(ctx, s.Store, userID, int64(len(content))))
 }
 
-// checkUploadQuota refuses an upload of size bytes that would break the
-// per-file or storage limit of the user.
-func (s *APIService) checkUploadQuota(ctx context.Context, userID int32, size int64) error {
-	return s.quotaError(ctx, userID, usagelimit.CheckUpload(ctx, s.Store, userID, size))
+// checkUploadQuota reserves storage bytes and returns a *Refusal when the
+// upload would break the per-file or storage limit of the user. The caller
+// must Release the reservation after the attachment row is persisted.
+func (s *APIService) checkUploadQuota(ctx context.Context, userID int32, size int64) (*usagelimit.Reservation, error) {
+	res, err := usagelimit.CheckUpload(ctx, s.Store, s.UsageLimitTracker, userID, size)
+	if err != nil {
+		return nil, s.quotaError(ctx, userID, err)
+	}
+	return res, nil
 }
 
-// checkReplaceQuota refuses replacing a stored file of replacedSize bytes with
-// one of size bytes when it breaks a limit of userID, the file's owner.
-func (s *APIService) checkReplaceQuota(ctx context.Context, userID int32, size, replacedSize int64) error {
-	return s.quotaError(ctx, userID, usagelimit.CheckReplace(ctx, s.Store, userID, size, replacedSize))
+// checkReplaceQuota reserves the storage byte difference and returns a
+// *Refusal when replacing a stored file of replacedSize bytes with one of size
+// bytes breaks a limit of userID, the file's owner. The caller must Release the
+// reservation after the attachment row is updated.
+func (s *APIService) checkReplaceQuota(ctx context.Context, userID int32, size, replacedSize int64) (*usagelimit.Reservation, error) {
+	res, err := usagelimit.CheckReplace(ctx, s.Store, s.UsageLimitTracker, userID, size, replacedSize)
+	if err != nil {
+		return nil, s.quotaError(ctx, userID, err)
+	}
+	return res, nil
 }
 
 // checkFileSizeQuota refuses a file of size bytes that is larger than the
-// per-file limit of the user. It runs no count or sum query.
+// per-file limit of the user. It runs no count or sum query and makes no
+// reservation.
 func (s *APIService) checkFileSizeQuota(ctx context.Context, userID int32, size int64) error {
 	return s.quotaError(ctx, userID, usagelimit.CheckFileSize(ctx, s.Store, userID, size))
 }

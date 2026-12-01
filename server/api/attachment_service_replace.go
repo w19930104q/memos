@@ -125,13 +125,9 @@ func (s *APIService) finishAttachmentReplace(ctx context.Context, upload *attach
 		}
 		return s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + upload.state.uid})
 	}
-	// Check again at finish: the attachment may have been deleted, linked to a
-	// memo the user can no longer write, or the limits may have changed.
+	// The quota was reserved at start; only existence and access are rechecked.
 	replaced, user, err := s.findReplaceableAttachment(ctx, "attachments/"+upload.state.uid)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.checkReplaceQuota(ctx, replaced.CreatorID, upload.totalSize, replaced.Size); err != nil {
 		return nil, err
 	}
 	setting, err := s.Store.GetInstanceStorageSetting(ctx)
@@ -198,6 +194,8 @@ func (s *APIService) finishAttachmentReplace(ctx context.Context, upload *attach
 		return nil, mapMemoWriteError(err, "failed to replace attachment content")
 	}
 	upload.state.replaceCommitted = true
+	upload.state.quotaReservation.Release()
+	upload.state.quotaReservation = nil
 
 	updated, err := s.Store.GetAttachment(ctx, &store.FindAttachment{UID: &replaced.UID})
 	if err != nil {

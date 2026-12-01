@@ -60,9 +60,11 @@ func (s *APIService) CreateMemo(ctx context.Context, request *apipb.CreateMemoRe
 		return nil, err
 	}
 	// A comment is a memo row, so it counts against the memo limit too.
-	if err := s.checkMemoQuota(ctx, user.ID); err != nil {
+	quotaRes, err := s.checkMemoQuota(ctx, user.ID)
+	if err != nil {
 		return nil, err
 	}
+	defer quotaRes.Release()
 
 	var commentContextMemoID *int32
 	createFailure := "failed to create memo"

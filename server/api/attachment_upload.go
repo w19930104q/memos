@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/usememos/memos/core/usagelimit"
 	"github.com/usememos/memos/internal/ratelimit"
 	apipb "github.com/usememos/memos/proto/gen/api"
 	"github.com/usememos/memos/store"
@@ -36,6 +37,9 @@ type attachmentUploadState struct {
 	// replacement whose reload failed: its file still waits to be deleted.
 	replacedLeftover  *store.Attachment
 	finalizeAttempted bool
+	// quotaReservation holds the in-flight storage reservation made when the
+	// upload started. It is released after the attachment row is persisted.
+	quotaReservation *usagelimit.Reservation
 }
 
 type (
@@ -77,9 +81,13 @@ func (s *APIService) UploadAttachment(ctx context.Context, request *apipb.Upload
 	}
 	defer upload.mu.Unlock()
 	if err := ctx.Err(); err != nil {
+		upload.state.quotaReservation.Release()
+		upload.state.quotaReservation = nil
 		return nil, status.FromContextError(err).Err()
 	}
 	if err := upload.write(request.WriteOffset, request.Data, request.FinishWrite); err != nil {
+		upload.state.quotaReservation.Release()
+		upload.state.quotaReservation = nil
 		return nil, err
 	}
 	var attachment *apipb.Attachment
@@ -89,6 +97,8 @@ func (s *APIService) UploadAttachment(ctx context.Context, request *apipb.Upload
 		attachment, err = s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + upload.state.uid})
 	} else if request.FinishWrite {
 		if upload.committedSize != upload.totalSize {
+			upload.state.quotaReservation.Release()
+			upload.state.quotaReservation = nil
 			return nil, status.Errorf(codes.FailedPrecondition, "upload is incomplete")
 		}
 		attachment, err = s.finishAttachmentUpload(ctx, upload)
@@ -103,6 +113,8 @@ func (s *APIService) UploadAttachment(ctx context.Context, request *apipb.Upload
 		}
 	}
 	if err != nil {
+		upload.state.quotaReservation.Release()
+		upload.state.quotaReservation = nil
 		return nil, err
 	}
 	upload.expireTime = time.Now().Add(uploadTTL)
@@ -131,6 +143,7 @@ func (s *APIService) startAttachmentUpload(ctx context.Context, request *apipb.U
 		return "", nil, status.Errorf(codes.InvalidArgument, "data exceeds total_size")
 	}
 	var replaced *store.Attachment
+	var quotaRes *usagelimit.Reservation
 	if spec.ReplaceAttachment != "" {
 		if err := validateReplaceSpec(spec); err != nil {
 			return "", nil, err
@@ -139,12 +152,17 @@ func (s *APIService) startAttachmentUpload(ctx context.Context, request *apipb.U
 		if err != nil {
 			return "", nil, err
 		}
-		if err := s.checkReplaceQuota(ctx, target.CreatorID, spec.TotalSize, target.Size); err != nil {
+		quotaRes, err = s.checkReplaceQuota(ctx, target.CreatorID, spec.TotalSize, target.Size)
+		if err != nil {
 			return "", nil, err
 		}
 		replaced = target
-	} else if err := s.checkUploadQuota(ctx, ownerID, spec.TotalSize); err != nil {
-		return "", nil, err
+	} else {
+		var err error
+		quotaRes, err = s.checkUploadQuota(ctx, ownerID, spec.TotalSize)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	// Validate before allocating a temporary file. Keep the original MIME type
 	// so an omitted type can be sniffed from real bytes at finalization.
@@ -156,9 +174,10 @@ func (s *APIService) startAttachmentUpload(ctx context.Context, request *apipb.U
 	}
 	create, err := s.prepareAttachment(ctx, &apipb.CreateAttachmentRequest{Attachment: validationMetadata, AttachmentId: spec.AttachmentId})
 	if err != nil {
+		quotaRes.Release()
 		return "", nil, err
 	}
-	state := attachmentUploadState{metadata: metadata, uid: create.UID}
+	state := attachmentUploadState{metadata: metadata, uid: create.UID, quotaReservation: quotaRes}
 	if replaced != nil {
 		state.uid, state.replace = replaced.UID, true
 	}
@@ -183,11 +202,9 @@ func (s *APIService) finishAttachmentUpload(ctx context.Context, upload *attachm
 			return s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + upload.state.uid})
 		}
 	}
-	// Check again at finish: the limits may have changed, and other uploads
-	// of the same user may have finished since this one started.
-	if err := s.checkUploadQuota(ctx, upload.ownerID, upload.totalSize); err != nil {
-		return nil, err
-	}
+	// The quota was reserved at start; no re-check is needed because the
+	// tracker prevents other requests from using those bytes. The reservation
+	// is released after the row persists so the next check sees DB + 0.
 	setting, err := s.Store.GetInstanceStorageSetting(ctx)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to get storage setting: %v", err)
@@ -209,5 +226,10 @@ func (s *APIService) finishAttachmentUpload(ctx context.Context, upload *attachm
 	}
 	create.Size = upload.totalSize
 	upload.state.finalizeAttempted = true
-	return s.processAndSaveAttachment(ctx, create, setting, file)
+	attachment, err := s.processAndSaveAttachment(ctx, create, setting, file)
+	if err == nil {
+		upload.state.quotaReservation.Release()
+		upload.state.quotaReservation = nil
+	}
+	return attachment, err
 }

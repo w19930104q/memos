@@ -20,6 +20,7 @@ import (
 	"github.com/usememos/memos/internal/linkmeta"
 	"github.com/usememos/memos/internal/profile"
 	"github.com/usememos/memos/internal/ratelimit"
+	"github.com/usememos/memos/core/usagelimit"
 	"github.com/usememos/memos/markdown"
 	apipb "github.com/usememos/memos/proto/gen/api"
 	"github.com/usememos/memos/server/auth"
@@ -83,6 +84,9 @@ type APIService struct {
 	// nil allows every registration.
 	SignupPolicy ratelimit.SignupPolicy
 
+	// UsageLimitTracker prevents concurrent requests from bypassing usage limits.
+	UsageLimitTracker *usagelimit.InFlightTracker
+
 	// thumbnailSemaphore limits concurrent thumbnail generation to prevent memory exhaustion
 	thumbnailSemaphore       *semaphore.Weighted
 	imageProcessingSemaphore *semaphore.Weighted
@@ -112,6 +116,7 @@ func NewAPIService(secret string, profile *profile.Profile, store *store.Store) 
 		RateLimiter:              newProfileRateLimiter(profile),
 		thumbnailSemaphore:       semaphore.NewWeighted(3), // Limit to 3 concurrent thumbnail generations
 		imageProcessingSemaphore: semaphore.NewWeighted(2),
+		UsageLimitTracker:        usagelimit.NewInFlightTracker(),
 	}
 	service.linkMetadataFetcher = linkmeta.NewHTMLMetaFetcher()
 	return service

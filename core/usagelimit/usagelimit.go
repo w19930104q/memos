@@ -5,9 +5,8 @@
 // users it applies to, or applies to every user, and carries an optional limit
 // per metric. The first entry that names a user is that user's limit set,
 // whole; the last entry applies to every user and is the default. An unset
-// limit is unlimited, as is 0. Usage is counted live on every check, so there
-// are no stored counters that can drift; concurrent requests can therefore
-// overshoot a limit by the number of requests in flight.
+// limit is unlimited, as is 0. Usage is counted live on every check. An
+// InFlightTracker prevents concurrent requests from overshooting a limit.
 package usagelimit
 
 import (
@@ -62,6 +61,29 @@ func Resolve(setting *storepb.InstanceUsageLimitsSetting, userID int32) Effectiv
 	return Effective{Index: -1}
 }
 
+// Reservation holds quota reserved by a check. The caller must call Release
+// when the operation fails or is cancelled. A successful commit must also call
+// Release after the database row is persisted: the database value will then
+// reflect the usage, so the released in-flight reservation keeps the total
+// correct for the next check. Release is nil-safe.
+type Reservation struct {
+	tracker *InFlightTracker
+	userID  int32
+	memos   int64
+	storage int64
+}
+
+// Release returns reserved quota to the tracker.
+func (r *Reservation) Release() {
+	if r == nil {
+		return
+	}
+	if r.memos > 0 {
+		r.tracker.ReleaseMemo(r.userID)
+	}
+	r.tracker.ReleaseStorage(r.storage, r.userID)
+}
+
 // Refusal is returned when an action would exceed a usage limit.
 type Refusal struct {
 	Metric Metric
@@ -101,29 +123,32 @@ func (e Effective) refuse(metric Metric, limit, usage int64) error {
 	return &Refusal{Metric: metric, Limit: limit, Usage: usage, Index: e.Index}
 }
 
-// CheckMemoCreate returns a *Refusal when userID has reached the memo limit.
-// With no memo limit in effect it runs no count query.
-func CheckMemoCreate(ctx context.Context, s Store, userID int32) error {
+// CheckMemoCreate returns a *Reservation and nil error when userID may create a
+// memo, or nil and a *Refusal when the limit is reached. The caller must
+// Release the reservation after the database row is persisted. When rt is nil
+// no reservation is made and the check is advisory only.
+func CheckMemoCreate(ctx context.Context, s Store, rt *InFlightTracker, userID int32) (*Reservation, error) {
 	effective, err := EffectiveFor(ctx, s, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	limit := effective.Entry.GetMemoCount()
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	count, err := s.CountUserMemos(ctx, userID)
 	if err != nil {
-		return errors.Wrap(err, "failed to count memos")
+		return nil, errors.Wrap(err, "failed to count memos")
 	}
-	if count >= limit {
-		return effective.refuse(MetricMemoCount, limit, count)
+	if !rt.ReserveMemo(count, limit, userID) {
+		return nil, effective.refuse(MetricMemoCount, limit, count)
 	}
-	return nil
+	return &Reservation{tracker: rt, userID: userID, memos: 1}, nil
 }
 
 // CheckFileSize returns a *Refusal when a file of size bytes is larger than
-// the per-file limit of userID. It runs no count or sum query.
+// the per-file limit of userID. It runs no count or sum query and makes no
+// reservation.
 func CheckFileSize(ctx context.Context, s Store, userID int32, size int64) error {
 	effective, err := EffectiveFor(ctx, s, userID)
 	if err != nil {
@@ -133,7 +158,8 @@ func CheckFileSize(ctx context.Context, s Store, userID int32, size int64) error
 }
 
 // CheckMemoContentSize returns a *Refusal when content of size bytes is larger
-// than the per-memo content limit of userID. It runs no count or sum query.
+// than the per-memo content limit of userID. It runs no count or sum query and
+// makes no reservation.
 func CheckMemoContentSize(ctx context.Context, s Store, userID int32, size int64) error {
 	effective, err := EffectiveFor(ctx, s, userID)
 	if err != nil {
@@ -152,55 +178,59 @@ func (e Effective) checkFileSize(size int64) error {
 	return nil
 }
 
-// CheckUpload returns a *Refusal when storing a file of size bytes would break
-// the per-file limit or the storage limit of userID. With no storage limit in
-// effect it runs no sum query.
-func CheckUpload(ctx context.Context, s Store, userID int32, size int64) error {
+// CheckUpload returns a *Reservation and nil error when storing a file of size
+// bytes would stay within the per-file and storage limits of userID. The caller
+// must Release the reservation after the attachment row is persisted. When rt
+// is nil no reservation is made and the check is advisory only.
+func CheckUpload(ctx context.Context, s Store, rt *InFlightTracker, userID int32, size int64) (*Reservation, error) {
 	effective, err := EffectiveFor(ctx, s, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := effective.checkFileSize(size); err != nil {
-		return err
+		return nil, err
 	}
 	limit := effective.Entry.GetStorageBytes()
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	used, err := s.GetAttachmentStorageUsage(ctx, userID)
 	if err != nil {
-		return errors.Wrap(err, "failed to sum storage usage")
+		return nil, errors.Wrap(err, "failed to sum storage usage")
 	}
-	if used+size > limit {
-		return effective.refuse(MetricStorageBytes, limit, used)
+	if !rt.ReserveStorage(used, limit, size, userID) {
+		return nil, effective.refuse(MetricStorageBytes, limit, used)
 	}
-	return nil
+	return &Reservation{tracker: rt, userID: userID, storage: size}, nil
 }
 
-// CheckReplace returns a *Refusal when replacing a stored file of replacedSize
-// bytes with one of size bytes would break the per-file limit or the storage
-// limit of userID. Only the difference counts toward storage, so a replacement
-// no larger than the file it replaces is never refused for storage.
-func CheckReplace(ctx context.Context, s Store, userID int32, size, replacedSize int64) error {
+// CheckReplace returns a *Reservation and nil error when replacing a stored
+// file of replacedSize bytes with one of size bytes would stay within the
+// per-file and storage limits of userID. Only the difference counts toward
+// storage, so a replacement no larger than the file it replaces is never
+// refused for storage. The caller must Release the reservation after the
+// attachment row is updated. When rt is nil no reservation is made.
+func CheckReplace(ctx context.Context, s Store, rt *InFlightTracker, userID int32, size, replacedSize int64) (*Reservation, error) {
 	effective, err := EffectiveFor(ctx, s, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := effective.checkFileSize(size); err != nil {
-		return err
+		return nil, err
 	}
 	limit := effective.Entry.GetStorageBytes()
 	if limit <= 0 || size <= replacedSize {
-		return nil
+		return nil, nil
 	}
+	diff := size - replacedSize
 	used, err := s.GetAttachmentStorageUsage(ctx, userID)
 	if err != nil {
-		return errors.Wrap(err, "failed to sum storage usage")
+		return nil, errors.Wrap(err, "failed to sum storage usage")
 	}
-	if used-replacedSize+size > limit {
-		return effective.refuse(MetricStorageBytes, limit, used)
+	if !rt.ReserveStorage(used, limit, diff, userID) {
+		return nil, effective.refuse(MetricStorageBytes, limit, used)
 	}
-	return nil
+	return &Reservation{tracker: rt, userID: userID, storage: diff}, nil
 }
 
 // Usage is a user's usage and the limit set in effect for the user.

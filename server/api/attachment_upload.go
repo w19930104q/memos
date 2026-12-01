@@ -177,10 +177,7 @@ func (s *APIService) finishAttachmentUpload(ctx context.Context, upload *attachm
 			return nil, status.Errorf(codes.Internal, "failed to resolve previous finalization: %v", err)
 		}
 		if persisted != nil {
-			if persisted.CreatorID != upload.ownerID {
-				return nil, status.Errorf(codes.AlreadyExists, "attachment ID already exists")
-			}
-			return s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + upload.state.uid})
+			return s.verifyOrReturnExistingAttachment(ctx, persisted, upload)
 		}
 	}
 	// Check again at finish: the limits may have changed, and other uploads
@@ -208,6 +205,39 @@ func (s *APIService) finishAttachmentUpload(ctx context.Context, upload *attachm
 		return nil, err
 	}
 	create.Size = upload.totalSize
+
+	// Idempotency guard: a client that retries after a lost response reuses the
+	// same attachment ID. When the previous attempt already committed the row,
+	// return it directly instead of duplicating. When a different owner or
+	// content claims the same ID, report a conflict.
+	existing, err := s.Store.GetAttachment(ctx, &store.FindAttachment{UID: &upload.state.uid})
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to check existing attachment: %v", err)
+	}
+	if existing != nil {
+		return s.verifyOrReturnExistingAttachment(ctx, existing, upload, create)
+	}
+
 	upload.state.finalizeAttempted = true
 	return s.processAndSaveAttachment(ctx, create, setting, file)
+}
+
+// verifyOrReturnExistingAttachment checks whether an already-persisted
+// attachment matches the upload that is finishing. With no create it compares
+// owner and total size only (used by the finalizeAttempted fast path). With a
+// create it also requires matching filename and type, which are available only
+// after content sniffing.
+func (s *APIService) verifyOrReturnExistingAttachment(ctx context.Context, existing *store.Attachment, upload *attachmentUpload, create ...*store.Attachment) (*apipb.Attachment, error) {
+	if existing.CreatorID != upload.ownerID {
+		return nil, status.Errorf(codes.AlreadyExists, "attachment ID already exists")
+	}
+	if existing.Size != upload.totalSize {
+		return nil, status.Errorf(codes.AlreadyExists, "attachment ID already exists with different content")
+	}
+	if len(create) > 0 && create[0] != nil {
+		if existing.Filename != create[0].Filename || existing.Type != create[0].Type {
+			return nil, status.Errorf(codes.AlreadyExists, "attachment ID already exists with different content")
+		}
+	}
+	return s.GetAttachment(ctx, &apipb.GetAttachmentRequest{Name: "attachments/" + upload.state.uid})
 }

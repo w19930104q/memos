@@ -364,6 +364,103 @@ func TestUploadAttachmentMediaProcessing(t *testing.T) {
 	}
 }
 
+func TestUploadAttachmentIdempotentFinish(t *testing.T) {
+	svc, ctx := newUploadTestService(t)
+
+	// Upload with a fixed attachment ID. This simulates a browser choosing the
+	// ID ahead of time so a retry after a lost response can be recognised.
+	const attachmentID = "my-fixed-attachment-id"
+	const content = "hello world"
+
+	spec := uploadSpec("note.txt", int64(len(content)))
+	spec.Spec.AttachmentId = attachmentID
+	spec.Spec.Attachment.Type = "text/plain"
+	result, err := svc.UploadAttachment(ctx, &apipb.UploadAttachmentRequest{
+		Upload: spec, Data: []byte(content), FinishWrite: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "attachments/"+attachmentID, result.Attachment.Name)
+
+	// Simulate a retry: a new spec with the same attachment ID, same owner,
+	// same filename, type, and size. The server must recognise it as already
+	// completed and return the existing attachment instead of creating a
+	// duplicate.
+	retrySpec := uploadSpec("note.txt", int64(len(content)))
+	retrySpec.Spec.AttachmentId = attachmentID
+	retrySpec.Spec.Attachment.Type = "text/plain"
+	retryResult, err := svc.UploadAttachment(ctx, &apipb.UploadAttachmentRequest{
+		Upload: retrySpec, Data: []byte(content), FinishWrite: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, result.Attachment.Name, retryResult.Attachment.Name)
+	require.Equal(t, result.Attachment.Size, retryResult.Attachment.Size)
+
+	// Only one attachment row should exist.
+	rows, err := svc.Store.ListAttachments(ctx, &store.FindAttachment{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+}
+
+func TestUploadAttachmentIdempotentDifferentUser(t *testing.T) {
+	svc, ctx := newUploadTestService(t)
+
+	const attachmentID = "conflict-id"
+	const content = "secret data"
+
+	spec := uploadSpec("secret.txt", int64(len(content)))
+	spec.Spec.AttachmentId = attachmentID
+	spec.Spec.Attachment.Type = "text/plain"
+	_, err := svc.UploadAttachment(ctx, &apipb.UploadAttachmentRequest{
+		Upload: spec, Data: []byte(content), FinishWrite: true,
+	})
+	require.NoError(t, err)
+
+	// A different user tries to upload with the same ID.
+	other := createSpaceTestUser(context.Background(), t, svc, "other-user", store.RoleUser)
+	otherCtx := userCtx(context.Background(), other.ID)
+	otherSpec := uploadSpec("secret.txt", int64(len(content)))
+	otherSpec.Spec.AttachmentId = attachmentID
+	otherSpec.Spec.Attachment.Type = "text/plain"
+	_, err = svc.UploadAttachment(otherCtx, &apipb.UploadAttachmentRequest{
+		Upload: otherSpec, Data: []byte(content), FinishWrite: true,
+	})
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+}
+
+func TestUploadAttachmentIdempotentDifferentContent(t *testing.T) {
+	svc, ctx := newUploadTestService(t)
+
+	const attachmentID = "content-mismatch-id"
+
+	// First upload with one set of content.
+	spec := uploadSpec("original.txt", 5)
+	spec.Spec.AttachmentId = attachmentID
+	spec.Spec.Attachment.Type = "text/plain"
+	_, err := svc.UploadAttachment(ctx, &apipb.UploadAttachmentRequest{
+		Upload: spec, Data: []byte("hello"), FinishWrite: true,
+	})
+	require.NoError(t, err)
+
+	// Retry with the same ID but different filename — must conflict.
+	badFilenameSpec := uploadSpec("different.txt", 5)
+	badFilenameSpec.Spec.AttachmentId = attachmentID
+	badFilenameSpec.Spec.Attachment.Type = "text/plain"
+	_, err = svc.UploadAttachment(ctx, &apipb.UploadAttachmentRequest{
+		Upload: badFilenameSpec, Data: []byte("hello"), FinishWrite: true,
+	})
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+
+	// Retry with the same ID but different size — must conflict.
+	badSizeSpec := uploadSpec("original.txt", 10)
+	badSizeSpec.Spec.AttachmentId = attachmentID
+	badSizeSpec.Spec.Attachment.Type = "text/plain"
+	_, err = svc.UploadAttachment(ctx, &apipb.UploadAttachmentRequest{
+		Upload: badSizeSpec, Data: []byte("hello world"), FinishWrite: true,
+	})
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+}
+
+
 // setDefaultUploadLimitForTest stores one all-users entry with the given
 // per-file limit.
 func setDefaultUploadLimitForTest(ctx context.Context, t *testing.T, s *store.Store, uploadBytes int64) {
